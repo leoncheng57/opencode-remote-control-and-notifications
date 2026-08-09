@@ -1,0 +1,8 @@
+# Real configuration (contains machine-specific values)
+config.env
+
+# Never commit notification topics — an ntfy topic name IS the password
+ntfy-topic
+
+# Logs
+*.log

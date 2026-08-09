@@ -1,0 +1,137 @@
+# opencode-remote-control-and-notifications
+
+Drive [OpenCode](https://opencode.ai) agent sessions from your phone, from
+anywhere, with push notifications when the agent finishes or needs you.
+
+```
+┌─────────┐   Tailscale (WireGuard)   ┌──────────────────────┐
+│  phone   │ ────────────────────────▶ │  Mac: opencode web   │
+│ browser  │   http://100.x.y.z:4096   │  (tailnet-only bind) │
+└─────────┘                           └──────────┬───────────┘
+     ▲                                            │ session idle /
+     │  push notification (tap to open session)   │ needs approval /
+     │                                            │ question
+┌────┴────┐                            ┌──────────▼───────────┐
+│ ntfy app │ ◀───────────────────────── │  ntfy-notify plugin  │
+└─────────┘      https://ntfy.sh        └──────────────────────┘
+```
+
+Everything — code, credentials, transcripts — stays on your machine. There is
+no vendor relay: Tailscale provides the transport, ntfy provides the pushes.
+
+## Components
+
+| Piece | Role |
+|---|---|
+| `bin/oc-web` | Launches `opencode web` bound **only** to the Tailscale IP |
+| `bin/oc-link` | Prints a phone-bookmarkable deep link (+ QR) for any project |
+| `bin/oc-notify-test` | Sends a test push to verify the notification channel |
+| `plugins/ntfy-notify.js` | OpenCode plugin publishing rich ntfy notifications |
+| `install.sh` | Idempotent setup (topic, symlink, config registration) |
+
+## Setup
+
+One-time prerequisites:
+
+1. **Tailscale** on the Mac (`brew install --cask tailscale`, log in) and on
+   your phone (same tailnet).
+2. **ntfy** app on your phone ([iOS](https://apps.apple.com/us/app/ntfy/id1625396347) /
+   [Android](https://play.google.com/store/apps/details?id=io.heckel.ntfy)).
+
+Then:
+
+```bash
+./install.sh
+# subscribe to the printed topic in the ntfy app (server: ntfy.sh)
+echo 'export PATH="<repo>/bin:$PATH"' >> ~/.zshrc   # installer prints exact line
+```
+
+## Daily use
+
+```bash
+oc-web                          # start serving (default root: ~/Documents/Projects)
+oc-web ~/some/other/root        # serve a different project root
+OC_SERVE_DIR=~/x oc-web         # same, via env var
+```
+
+Serve-dir precedence: positional arg → `OC_SERVE_DIR` → `SERVE_DIR` in
+`config.env` → `~/Documents/Projects`.
+
+On the phone: open the URL/QR that `oc-web` prints (Tailscale must be
+connected — Wi-Fi or cellular both work), or bookmark per-project links:
+
+```bash
+oc-link ~/Documents/Projects/helix-hub          # new-session view for a project
+oc-link ~/Documents/Projects/helix-hub ses_xxx  # link to an existing session
+oc-notify-test                                  # should buzz your phone
+```
+
+Keep `oc-web` running in a terminal or tmux; it must stay up (and the Mac
+awake) for remote access.
+
+## Notifications
+
+The plugin publishes to your private topic on three triggers:
+
+| Trigger | Priority | Content |
+|---|---|---|
+| Session idle (turn done) | default | Session title, final-message snippet, turn duration |
+| Permission requested | high | What the agent wants to run (e.g. the bash command) |
+| Question asked | high | The question text and option labels |
+
+Tapping a notification opens the exact session in the web UI (via the ntfy
+`Click` action; enabled when the server is started through `oc-web`).
+
+Knobs (env vars, read by the plugin):
+
+- `OPENCODE_NTFY_TOPIC` — override the topic file
+- `OPENCODE_NTFY_SERVER` — self-hosted ntfy instance
+- `OPENCODE_NTFY_DISABLED=1` — kill switch
+
+## Security model
+
+- **The web server has no password.** That is deliberate and safe *only*
+  because `oc-web` binds exclusively to the Tailscale interface: nothing on
+  the LAN or internet can reach it, and tailnet traffic is WireGuard-encrypted
+  end to end. `oc-web` refuses to start if Tailscale is down rather than fall
+  back to a broader bind. Never re-bind to `0.0.0.0` without setting
+  `OPENCODE_SERVER_PASSWORD`.
+- **The ntfy topic name is a password.** Anyone who knows it can read your
+  notifications (session titles, message snippets) and send you fakes. It is
+  generated with a random suffix, stored chmod-600, and gitignored. Rotate it
+  by deleting `~/.config/opencode/ntfy-topic` and re-running `install.sh`.
+- Notification bodies may contain fragments of agent output. If that is too
+  much exposure for public ntfy.sh, point `NTFY_SERVER` at a self-hosted
+  instance inside the tailnet.
+
+## Upstream bugs & workarounds (remove when fixed)
+
+1. **Web UI "Add project" shows "No folders found"** — the folder picker is
+   hard-rooted at `$HOME`, whose file index effectively never finishes
+   building. `oc-web` works around it by exporting
+   `OPENCODE_TEST_HOME=<serve dir>` (gate: `PROJECT_HOME_OVERRIDE` in
+   `config.env`). Side-effects while enabled: `~/.claude` skill discovery
+   looks under the fake home; `~` in path displays refers to the serve dir.
+   Track: [#41155](https://github.com/anomalyco/opencode/issues/41155),
+   [#37611](https://github.com/anomalyco/opencode/issues/37611),
+   [PR #41153](https://github.com/anomalyco/opencode/pull/41153).
+2. **Homepage looks empty in a fresh browser** — the project/session rail is
+   per-browser state; nothing appears until you add a project or open a deep
+   link. Related: [#37606](https://github.com/anomalyco/opencode/issues/37606),
+   [#40399](https://github.com/anomalyco/opencode/issues/40399).
+3. **Plugin multi-instance gotcha** (already handled in `ntfy-notify.js`):
+   `opencode web` creates one plugin instance *per project directory*, each
+   with its own event bus. A process-wide "install once" guard silently
+   disables notifications for every project except the first — do not add one.
+   Shared state (debounce, message tracking) lives on `globalThis` instead.
+
+## Troubleshooting
+
+- **No notifications**: `oc-notify-test` first. If that works, restart
+  `oc-web` (plugins load at server start) and check the topic file exists.
+- **Phone can't reach the URL**: check the Tailscale app is connected on the
+  phone; `tailscale status` on the Mac; both devices in the same tailnet.
+- **Folder picker empty**: confirm `PROJECT_HOME_OVERRIDE=1` in `config.env`
+  and that you started the server via `oc-web`.
+- **Idle push has no message snippet**: expected when a turn ends with only
+  tool calls and no text output — the body falls back to the session title.
