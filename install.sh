@@ -101,10 +101,12 @@ else
 fi
 
 echo
-echo "done. add the launcher scripts to your PATH:"
+echo "done. add the CLI to your PATH:"
 echo "  echo 'export PATH=\"$REPO_DIR/bin:\$PATH\"' >> ~/.zshrc"
 echo
 echo "then:"
-echo "  oc-web                    # start the tailnet-only web server"
-echo "  oc-link <project-dir>     # phone bookmark + QR for a project"
-echo "  oc-notify-test            # verify push notifications"
+echo "  oc-remote --help                       # list all commands"
+echo "  oc-remote web                         # start the web server"
+echo "  oc-remote link <project-dir>           # phone bookmark + QR"
+echo "  oc-remote notify-test                  # verify push notifications"
+echo "  oc-remote topic [--url|--qr]           # reveal your ntfy topic"

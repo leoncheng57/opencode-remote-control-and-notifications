@@ -1,0 +1,236 @@
+#!/usr/bin/env bash
+# oc-remote - remote OpenCode control over Tailscale with ntfy notifications.
+set -euo pipefail
+
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+[ -f "$REPO_DIR/config.env" ] && source "$REPO_DIR/config.env"
+
+PORT="${PORT:-4096}"
+NTFY_SERVER="${NTFY_SERVER:-https://ntfy.sh}"
+PROJECT_HOME_OVERRIDE="${PROJECT_HOME_OVERRIDE:-1}"
+TOPIC_FILE="$HOME/.config/opencode/ntfy-topic"
+
+usage() {
+  cat <<'EOF'
+oc-remote - remote OpenCode control via Tailscale with ntfy notifications
+
+Usage:
+  oc-remote web [serve-dir]                   Start OpenCode web (tailnet only)
+  oc-remote link <project-dir> [session-id]   Print a phone deep link and QR
+  oc-remote notify-test                       Send a test push notification
+  oc-remote topic [--url|--qr]                Reveal your ntfy topic
+  oc-remote help                              Show this help
+
+Run `oc-remote <command> --help` for command-specific help.
+
+Configuration:
+  Edit config.env alongside this repository. See config.env.example for
+  SERVE_DIR, PORT, NTFY_SERVER, and PROJECT_HOME_OVERRIDE.
+EOF
+}
+
+require_topic() {
+  if [ ! -f "$TOPIC_FILE" ]; then
+    echo "error: $TOPIC_FILE not found. Run install.sh first." >&2
+    exit 1
+  fi
+  cat "$TOPIC_FILE"
+}
+
+tailscale_ip() {
+  if ! command -v tailscale >/dev/null 2>&1; then
+    echo "error: tailscale CLI not found. Install: brew install --cask tailscale" >&2
+    exit 1
+  fi
+  local ip
+  ip="$(tailscale ip -4 2>/dev/null | head -1 || true)"
+  if [ -z "$ip" ]; then
+    echo "error: no Tailscale IPv4 address. Is Tailscale running and logged in?" >&2
+    echo "       (refusing to bind to a non-tailnet interface)" >&2
+    exit 1
+  fi
+  printf '%s\n' "$ip"
+}
+
+b64url() {
+  printf '%s' "$1" | base64 | tr '+/' '-_' | tr -d '='
+}
+
+cmd_web_help() {
+  cat <<'EOF'
+Usage: oc-remote web [serve-dir]
+
+Start `opencode web` bound exclusively to this machine's Tailscale IP.
+The command refuses to start if Tailscale is unavailable.
+
+Serve-directory precedence:
+  1. Positional serve-dir
+  2. OC_SERVE_DIR environment variable
+  3. SERVE_DIR in config.env
+  4. ~/Documents/Projects
+EOF
+}
+
+cmd_web() {
+  if [ "${1:-}" = "--help" ] || [ "${1:-}" = "-h" ]; then
+    cmd_web_help
+    return
+  fi
+  if [ $# -gt 1 ]; then
+    cmd_web_help >&2
+    exit 1
+  fi
+
+  local root ts_ip url topic
+  root="${1:-${OC_SERVE_DIR:-${SERVE_DIR:-$HOME/Documents/Projects}}}"
+  root="${root/#\~/$HOME}"
+  if [ ! -d "$root" ]; then
+    echo "error: serve dir does not exist: $root" >&2
+    exit 1
+  fi
+  ts_ip="$(tailscale_ip)"
+  url="http://$ts_ip:$PORT"
+  export OC_WEB_URL="$url"
+  export OPENCODE_NTFY_SERVER="$NTFY_SERVER"
+  if [ "$PROJECT_HOME_OVERRIDE" = "1" ]; then
+    export OPENCODE_TEST_HOME="$root"
+  fi
+
+  echo "opencode web (tailnet-only)"
+  echo "  serve dir : $root"
+  echo "  url       : $url"
+  [ "$PROJECT_HOME_OVERRIDE" = "1" ] && echo "  picker    : rooted at serve dir (OPENCODE_TEST_HOME workaround)"
+  if [ -f "$TOPIC_FILE" ]; then
+    topic="$(cat "$TOPIC_FILE")"
+    echo "  ntfy      : $NTFY_SERVER/$topic"
+  else
+    echo "  ntfy      : NOT CONFIGURED (run install.sh)"
+  fi
+  if command -v qrencode >/dev/null 2>&1; then
+    echo "  scan to open on your phone:"
+    qrencode -t ANSIUTF8 -m 1 "$url"
+  fi
+  echo
+  cd "$root"
+  exec opencode web --hostname "$ts_ip" --port "$PORT"
+}
+
+cmd_link_help() {
+  cat <<'EOF'
+Usage: oc-remote link <project-dir> [session-id]
+
+Print a phone-bookmarkable OpenCode web URL and terminal QR code.
+Without a session ID, the URL opens a new session for the project.
+EOF
+}
+
+cmd_link() {
+  if [ "${1:-}" = "--help" ] || [ "${1:-}" = "-h" ]; then
+    cmd_link_help
+    return
+  fi
+  if [ $# -lt 1 ] || [ $# -gt 2 ]; then
+    cmd_link_help >&2
+    exit 1
+  fi
+  local dir session ts_ip base url
+  dir="$(cd "${1/#\~/$HOME}" && pwd)"
+  session="${2:-}"
+  ts_ip="$(tailscale_ip)"
+  base="http://$ts_ip:$PORT"
+  if [ -n "$session" ]; then
+    url="$base/server/$(b64url "$base")/session/$session"
+  else
+    url="$base/$(b64url "$dir")/session"
+  fi
+  echo "$url"
+  if command -v qrencode >/dev/null 2>&1; then
+    qrencode -t ANSIUTF8 -m 1 "$url"
+  fi
+}
+
+cmd_notify_test_help() {
+  cat <<'EOF'
+Usage: oc-remote notify-test
+
+Send a high-priority test push to your configured ntfy topic.
+EOF
+}
+
+cmd_notify_test() {
+  if [ "${1:-}" = "--help" ] || [ "${1:-}" = "-h" ]; then
+    cmd_notify_test_help
+    return
+  fi
+  if [ $# -gt 0 ]; then
+    cmd_notify_test_help >&2
+    exit 1
+  fi
+  local topic
+  topic="$(require_topic)"
+  curl -sf \
+    -H "Title: oc-remote notify-test" \
+    -H "Priority: high" \
+    -H "Tags: bell" \
+    -d "Test notification sent $(date '+%Y-%m-%d %H:%M:%S'). If you can read this, pushes work." \
+    "$NTFY_SERVER/$topic" > /dev/null
+  echo "sent to $NTFY_SERVER/$topic"
+  echo "check your phone (ntfy app must be subscribed to this topic)"
+}
+
+cmd_topic_help() {
+  cat <<'EOF'
+Usage: oc-remote topic [--url|--qr]
+
+Reveal your ntfy topic:
+  no option   Print the topic name
+  --url       Print the full server/topic URL
+  --qr        Print an ntfy:// subscribe link and QR code
+
+The topic is effectively a password. Avoid exposing it in shared terminals,
+screenshots, or chat logs.
+EOF
+}
+
+cmd_topic() {
+  local topic host link
+  case "${1:-}" in
+    --help|-h) cmd_topic_help ;;
+    "") require_topic ;;
+    --url)
+      topic="$(require_topic)"
+      echo "$NTFY_SERVER/$topic"
+      ;;
+    --qr)
+      topic="$(require_topic)"
+      host="${NTFY_SERVER#*://}"
+      link="ntfy://$host/$topic"
+      echo "$link"
+      if command -v qrencode >/dev/null 2>&1; then
+        qrencode -t ANSIUTF8 -m 1 "$link"
+      else
+        echo "(install qrencode for a scannable QR: brew install qrencode)" >&2
+      fi
+      ;;
+    *)
+      cmd_topic_help >&2
+      exit 1
+      ;;
+  esac
+}
+
+command="${1:-help}"
+[ $# -gt 0 ] && shift
+case "$command" in
+  web) cmd_web "$@" ;;
+  link) cmd_link "$@" ;;
+  notify-test) cmd_notify_test "$@" ;;
+  topic) cmd_topic "$@" ;;
+  help|--help|-h) usage ;;
+  *)
+    echo "error: unknown command: $command" >&2
+    echo >&2
+    usage >&2
+    exit 1
+    ;;
+esac

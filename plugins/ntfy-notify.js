@@ -8,7 +8,7 @@
 //  - the agent asks a question (question tool) — includes the question text
 //
 // Notifications carry a Click action (tap to open the session in the web UI)
-// when OC_WEB_URL is set — the `oc-web` launcher exports it automatically.
+// when OC_WEB_URL is set — the `oc-remote web` launcher exports it automatically.
 //
 // Topic resolution order:
 //  1. OPENCODE_NTFY_TOPIC env var

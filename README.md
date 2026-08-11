@@ -23,10 +23,7 @@ no vendor relay: Tailscale provides the transport, ntfy provides the pushes.
 
 | Piece | Role |
 |---|---|
-| `bin/oc-web` | Launches `opencode web` bound **only** to the Tailscale IP |
-| `bin/oc-link` | Prints a phone-bookmarkable deep link (+ QR) for any project |
-| `bin/oc-notify-test` | Sends a test push to verify the notification channel |
-| `bin/oc-topic` | Reveals your ntfy topic (name, URL, or subscribe QR) |
+| `bin/oc-remote` | Unified CLI for the web server, project links, and notifications |
 | `plugins/ntfy-notify.js` | OpenCode plugin publishing rich ntfy notifications |
 | `install.sh` | Idempotent setup (topic, symlink, config registration) |
 
@@ -50,27 +47,28 @@ echo 'export PATH="<repo>/bin:$PATH"' >> ~/.zshrc   # installer prints exact lin
 ## Daily use
 
 ```bash
-oc-web                          # start serving (default root: ~/Documents/Projects)
-oc-web ~/some/other/root        # serve a different project root
-OC_SERVE_DIR=~/x oc-web         # same, via env var
+oc-remote --help                         # list every command
+oc-remote web                            # default root: ~/Documents/Projects
+oc-remote web ~/some/other/root          # serve a different project root
+OC_SERVE_DIR=~/x oc-remote web           # same, via env var
 ```
 
 Serve-dir precedence: positional arg → `OC_SERVE_DIR` → `SERVE_DIR` in
 `config.env` → `~/Documents/Projects`.
 
-On the phone: open the URL/QR that `oc-web` prints (Tailscale must be
+On the phone: open the URL/QR that `oc-remote web` prints (Tailscale must be
 connected — Wi-Fi or cellular both work), or bookmark per-project links:
 
 ```bash
-oc-link ~/Documents/Projects/helix-hub          # new-session view for a project
-oc-link ~/Documents/Projects/helix-hub ses_xxx  # link to an existing session
-oc-notify-test                                  # should buzz your phone
-oc-topic                                        # print your ntfy topic name
-oc-topic --url                                  # print the full ntfy.sh URL
-oc-topic --qr                                   # QR to subscribe from the ntfy app
+oc-remote link ~/Documents/Projects/helix-hub          # new-session project link
+oc-remote link ~/Documents/Projects/helix-hub ses_xxx  # existing session link
+oc-remote notify-test                                  # should buzz your phone
+oc-remote topic                                        # print your ntfy topic name
+oc-remote topic --url                                  # print the full ntfy.sh URL
+oc-remote topic --qr                                   # ntfy-app subscribe QR
 ```
 
-Keep `oc-web` running in a terminal or tmux; it must stay up (and the Mac
+Keep `oc-remote web` running in a terminal or tmux; it must stay up (and the Mac
 awake) for remote access.
 
 ## Notifications
@@ -84,7 +82,7 @@ The plugin publishes to your private topic on three triggers:
 | Question asked | high | The question text and option labels |
 
 Tapping a notification opens the exact session in the web UI (via the ntfy
-`Click` action; enabled when the server is started through `oc-web`).
+`Click` action; enabled when the server is started through `oc-remote web`).
 
 Knobs (env vars, read by the plugin):
 
@@ -95,9 +93,9 @@ Knobs (env vars, read by the plugin):
 ## Security model
 
 - **The web server has no password.** That is deliberate and safe *only*
-  because `oc-web` binds exclusively to the Tailscale interface: nothing on
+  because `oc-remote web` binds exclusively to the Tailscale interface: nothing on
   the LAN or internet can reach it, and tailnet traffic is WireGuard-encrypted
-  end to end. `oc-web` refuses to start if Tailscale is down rather than fall
+  end to end. `oc-remote web` refuses to start if Tailscale is down rather than fall
   back to a broader bind. Never re-bind to `0.0.0.0` without setting
   `OPENCODE_SERVER_PASSWORD`.
 - **The ntfy topic name is a password.** Anyone who knows it can read your
@@ -112,7 +110,7 @@ Knobs (env vars, read by the plugin):
 
 1. **Web UI "Add project" shows "No folders found"** — the folder picker is
    hard-rooted at `$HOME`, whose file index effectively never finishes
-   building. `oc-web` works around it by exporting
+   building. `oc-remote web` works around it by exporting
    `OPENCODE_TEST_HOME=<serve dir>` (gate: `PROJECT_HOME_OVERRIDE` in
    `config.env`). Side-effects while enabled: `~/.claude` skill discovery
    looks under the fake home; `~` in path displays refers to the serve dir.
@@ -131,11 +129,11 @@ Knobs (env vars, read by the plugin):
 
 ## Troubleshooting
 
-- **No notifications**: `oc-notify-test` first. If that works, restart
-  `oc-web` (plugins load at server start) and check the topic file exists.
+- **No notifications**: run `oc-remote notify-test` first. If that works,
+  restart `oc-remote web` (plugins load at server start) and check the topic file exists.
 - **Phone can't reach the URL**: check the Tailscale app is connected on the
   phone; `tailscale status` on the Mac; both devices in the same tailnet.
 - **Folder picker empty**: confirm `PROJECT_HOME_OVERRIDE=1` in `config.env`
-  and that you started the server via `oc-web`.
+  and that you started the server via `oc-remote web`.
 - **Idle push has no message snippet**: expected when a turn ends with only
   tool calls and no text output — the body falls back to the session title.
