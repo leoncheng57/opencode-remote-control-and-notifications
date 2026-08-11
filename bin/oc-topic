@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# oc-topic — reveal your ntfy topic (and optionally a subscribe QR).
+#
+# Usage:
+#   oc-topic            # print the topic name
+#   oc-topic --url       # print the full https://ntfy.sh/<topic> URL
+#   oc-topic --qr        # print a QR code encoding an ntfy:// subscribe link
+#
+# The topic name is effectively a password (see README's Security model) —
+# avoid pasting it into shared terminals, screenshots, or chat logs.
+set -euo pipefail
+
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+[ -f "$REPO_DIR/config.env" ] && source "$REPO_DIR/config.env"
+NTFY_SERVER="${NTFY_SERVER:-https://ntfy.sh}"
+
+TOPIC_FILE="$HOME/.config/opencode/ntfy-topic"
+if [ ! -f "$TOPIC_FILE" ]; then
+  echo "error: $TOPIC_FILE not found. Run install.sh first." >&2
+  exit 1
+fi
+TOPIC="$(cat "$TOPIC_FILE")"
+
+case "${1:-}" in
+  --url)
+    echo "$NTFY_SERVER/$TOPIC"
+    ;;
+  --qr)
+    HOST="${NTFY_SERVER#*://}"
+    LINK="ntfy://$HOST/$TOPIC"
+    echo "$LINK"
+    if command -v qrencode >/dev/null 2>&1; then
+      qrencode -t ANSIUTF8 -m 1 "$LINK"
+    else
+      echo "(install qrencode for a scannable QR: brew install qrencode)" >&2
+    fi
+    ;;
+  "")
+    echo "$TOPIC"
+    ;;
+  *)
+    echo "usage: oc-topic [--url|--qr]" >&2
+    exit 1
+    ;;
+esac

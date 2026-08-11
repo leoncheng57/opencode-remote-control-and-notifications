@@ -26,6 +26,7 @@ no vendor relay: Tailscale provides the transport, ntfy provides the pushes.
 | `bin/oc-web` | Launches `opencode web` bound **only** to the Tailscale IP |
 | `bin/oc-link` | Prints a phone-bookmarkable deep link (+ QR) for any project |
 | `bin/oc-notify-test` | Sends a test push to verify the notification channel |
+| `bin/oc-topic` | Reveals your ntfy topic (name, URL, or subscribe QR) |
 | `plugins/ntfy-notify.js` | OpenCode plugin publishing rich ntfy notifications |
 | `install.sh` | Idempotent setup (topic, symlink, config registration) |
 
@@ -64,6 +65,9 @@ connected — Wi-Fi or cellular both work), or bookmark per-project links:
 oc-link ~/Documents/Projects/helix-hub          # new-session view for a project
 oc-link ~/Documents/Projects/helix-hub ses_xxx  # link to an existing session
 oc-notify-test                                  # should buzz your phone
+oc-topic                                        # print your ntfy topic name
+oc-topic --url                                  # print the full ntfy.sh URL
+oc-topic --qr                                   # QR to subscribe from the ntfy app
 ```
 
 Keep `oc-web` running in a terminal or tmux; it must stay up (and the Mac
