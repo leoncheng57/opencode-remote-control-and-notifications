@@ -77,12 +77,19 @@ The plugin publishes to your private topic on three triggers:
 
 | Trigger | Priority | Content |
 |---|---|---|
-| Session idle (turn done) | default | Session title, final-message snippet, turn duration |
-| Permission requested | high | What the agent wants to run (e.g. the bash command) |
-| Question asked | high | The question text and option labels |
+| Session idle (turn done) | default | ✅ `Finished: <session title>` — final-message snippet, then `project · worked <duration>` |
+| Permission requested | high | 🔐 `Approval needed` — the command in a code block, then project |
+| Question asked | high | ❓ `Input needed` — question text with options as a bullet list, then project |
 
-Tapping a notification opens the exact session in the web UI (via the ntfy
-`Click` action; enabled when the server is started through `oc-remote web`).
+Bodies are sent as Markdown (rendered in the ntfy web app; shown as plain text
+on phones). Tapping a notification opens the exact session in the web UI via
+the ntfy `Click` action. `oc-remote web` saves its current tailnet URL to
+`~/.config/opencode/oc-web-url`, allowing notifications from ordinary OpenCode
+TUI processes to link to the running web UI too. Clickable notifications also
+get a 👆 emoji tag and inline action buttons: one for the session
+(`Open session` / `Review request` / `Answer in OpenCode`) and — when the
+project has a Git `origin` remote (GitHub, GitLab, etc.) — an `Open repo`
+button linking to the repository (SSH remotes are converted to HTTPS).
 
 Knobs (env vars, read by the plugin):
 

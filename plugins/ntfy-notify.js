@@ -23,6 +23,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
+import { execFileSync } from "node:child_process";
 
 const STATE_KEY = Symbol.for("opencode.ntfy.notify.state.v2");
 const IDLE_DEBOUNCE_MS = 30_000;
@@ -80,11 +81,61 @@ function base64url(value) {
     .replace(/=+$/, "");
 }
 
+function resolveWebUrl() {
+  const configured = (process.env.OC_WEB_URL || "").trim();
+  if (configured) return configured.replace(/\/+$/, "");
+  try {
+    const file = path.join(os.homedir(), ".config", "opencode", "oc-web-url");
+    const persisted = fs.readFileSync(file, "utf8").trim();
+    if (persisted) return persisted.replace(/\/+$/, "");
+  } catch (_) {}
+  return "";
+}
+
 function sessionLink(sessionId) {
-  const base = (process.env.OC_WEB_URL || "").replace(/\/+$/, "");
+  const base = resolveWebUrl();
   if (!base || !sessionId) return null;
   // Deployed web app route: /server/<b64url(server url)>/session/<id>
   return `${base}/server/${base64url(base)}/session/${sessionId}`;
+}
+
+function normalizeRemoteUrl(remote) {
+  if (!remote) return null;
+  let url = remote.trim();
+  if (!url) return null;
+  const wasSsh = /^(?:ssh|git):\/\//.test(url) || (!url.includes("://") && url.includes("@"));
+  // scp-like syntax: git@github.com:user/repo.git
+  const scp = url.match(/^(?:[\w.-]+@)([\w.-]+):(.+)$/);
+  if (scp && !url.includes("://")) {
+    url = `https://${scp[1]}/${scp[2]}`;
+  }
+  // ssh:// and git:// protocols → https://
+  url = url.replace(/^(?:ssh|git)?:\/\/(?:[\w.-]+@)?/, "https://");
+  if (!/^https?:\/\//.test(url)) return null;
+  try {
+    const parsed = new URL(url);
+    parsed.username = ""; // never leak embedded credentials
+    parsed.password = "";
+    if (wasSsh) parsed.port = ""; // an SSH port is not the web port
+    parsed.pathname = parsed.pathname.replace(/\.git\/?$/, "");
+    return parsed.toString().replace(/\/+$/, "");
+  } catch (_) {
+    return null;
+  }
+}
+
+function repoLink(directory) {
+  if (!directory) return null;
+  try {
+    const remote = execFileSync("git", ["-C", directory, "remote", "get-url", "origin"], {
+      encoding: "utf8",
+      timeout: 3000,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    return normalizeRemoteUrl(remote);
+  } catch (_) {
+    return null; // not a git repo, no remote, or git unavailable
+  }
 }
 
 function normalizeText(value, max = 1000) {
@@ -107,14 +158,27 @@ function formatDuration(ms) {
   return `${m}m ${s % 60}s`;
 }
 
-function publish(topic, { title, body, priority = "default", tags = "", click = null }) {
+function publish(topic, { title, body, priority = "default", tags = "", click = null, actions = [] }) {
   const headers = {
     Title: asciiHeader(title),
     Priority: priority,
+    Markdown: "yes",
   };
-  if (tags) headers.Tags = tags;
+  const tagList = tags ? tags.split(",").filter(Boolean) : [];
+  if (click) tagList.push("point_up_2"); // pointer emoji marks tappable notifications
+  if (tagList.length) headers.Tags = tagList.join(",");
   if (click) headers.Click = click;
+  const buttons = (actions || [])
+    .filter((a) => a && a.label && a.url)
+    .slice(0, 3) // ntfy allows at most three action buttons
+    // Labels must stay comma/semicolon-free: they delimit ntfy Actions fields.
+    .map((a) => `view, ${asciiHeader(a.label).replaceAll(",", "").replaceAll(";", "")}, ${a.url}`);
+  if (buttons.length) headers.Actions = buttons.join("; ");
   fetch(`${serverBase()}/${topic}`, { method: "POST", headers, body }).catch(() => {});
+}
+
+function contextLine(project, extra = null) {
+  return extra ? `\`${project}\` · ${extra}` : `\`${project}\``;
 }
 
 // ---------------------------------------------------------------------------
@@ -170,7 +234,16 @@ const NtfyNotify = async (ctx) => {
   const topic = resolveTopic();
   if (!topic) return {};
 
-  const project = path.basename((ctx && ctx.directory) || process.cwd());
+  const directory = (ctx && ctx.directory) || process.cwd();
+  const project = path.basename(directory);
+  const repoUrl = repoLink(directory); // resolved once per plugin instance
+
+  function buildActions(sessionUrl, sessionLabel) {
+    const actions = [];
+    if (sessionUrl) actions.push({ label: sessionLabel, url: sessionUrl });
+    if (repoUrl) actions.push({ label: "Open repo", url: repoUrl });
+    return actions;
+  }
 
   function notifyIdle(sessionId) {
     const key = sessionId || "unknown";
@@ -181,17 +254,20 @@ const NtfyNotify = async (ctx) => {
 
     const title = state.sessionTitle.get(key);
     const duration = formatDuration(now - (state.turnStart.get(key) || 0));
-    const parts = [];
     const text = snippet(state.lastAssistantText.get(key));
-    if (text) parts.push(text);
-    if (duration) parts.push(`(worked ${duration})`);
+    const body = [
+      text || "Agent finished its turn and is waiting for you.",
+      contextLine(project, duration ? `worked ${duration}` : null),
+    ].join("\n\n");
 
+    const link = sessionLink(key);
     publish(topic, {
-      title: `Done: ${title || "session"} [${project}]`,
-      body: parts.join(" ") || "Agent finished its turn and is waiting for you.",
+      title: `Finished: ${title || "session"}`,
+      body,
       priority: "default",
-      tags: "hourglass_done",
-      click: sessionLink(key),
+      tags: "white_check_mark",
+      click: link,
+      actions: buildActions(link, "Open session"),
     });
   }
 
@@ -206,19 +282,24 @@ const NtfyNotify = async (ctx) => {
       }
     }
     const sessionId = p.sessionID || props.sessionID;
+    const command = snippet(p.metadata && p.metadata.command);
     const what =
       snippet(p.title) ||
       snippet(p.pattern) ||
-      snippet(p.metadata && (p.metadata.command || p.metadata.description)) ||
+      command ||
+      snippet(p.metadata && p.metadata.description) ||
       snippet(p.type) ||
       "Permission requested.";
+    const detail = command && command !== what ? `${what}\n\n\`\`\`\n${command}\n\`\`\`` : command ? `\`\`\`\n${command}\n\`\`\`` : what;
 
+    const link = sessionLink(sessionId);
     publish(topic, {
-      title: `Approval needed [${project}]`,
-      body: what,
+      title: "Approval needed",
+      body: [detail, contextLine(project)].join("\n\n"),
       priority: "high",
-      tags: "raised_hand",
-      click: sessionLink(sessionId),
+      tags: "closed_lock_with_key",
+      click: link,
+      actions: buildActions(link, "Review request"),
     });
   }
 
@@ -234,7 +315,9 @@ const NtfyNotify = async (ctx) => {
           .filter(Boolean)
           .slice(0, 4)
       : [];
-    return options.length ? `${text} — options: ${options.join(" / ")}` : text;
+    return options.length
+      ? `${text}\n\n${options.map((o) => `- ${o}`).join("\n")}`
+      : text;
   }
 
   return {
@@ -264,12 +347,17 @@ const NtfyNotify = async (ctx) => {
     "tool.execute.before": async (input, output) => {
       if (!input || input.tool !== "question") return;
       const args = (output && output.args) || input.args;
+      const link = sessionLink(input.sessionID);
       publish(topic, {
-        title: `Question [${project}]`,
-        body: extractQuestion(args) || "The agent is asking for your input.",
+        title: "Input needed",
+        body: [
+          extractQuestion(args) || "The agent is asking for your input.",
+          contextLine(project),
+        ].join("\n\n"),
         priority: "high",
         tags: "question",
-        click: sessionLink(input.sessionID),
+        click: link,
+        actions: buildActions(link, "Answer in OpenCode"),
       });
     },
   };

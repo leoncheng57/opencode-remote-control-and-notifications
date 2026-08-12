@@ -9,6 +9,7 @@ PORT="${PORT:-4096}"
 NTFY_SERVER="${NTFY_SERVER:-https://ntfy.sh}"
 PROJECT_HOME_OVERRIDE="${PROJECT_HOME_OVERRIDE:-1}"
 TOPIC_FILE="$HOME/.config/opencode/ntfy-topic"
+WEB_URL_FILE="$HOME/.config/opencode/oc-web-url"
 
 usage() {
   cat <<'EOF'
@@ -92,6 +93,9 @@ cmd_web() {
   url="http://$ts_ip:$PORT"
   export OC_WEB_URL="$url"
   export OPENCODE_NTFY_SERVER="$NTFY_SERVER"
+  mkdir -p "$(dirname "$WEB_URL_FILE")"
+  printf '%s\n' "$url" > "$WEB_URL_FILE"
+  chmod 600 "$WEB_URL_FILE"
   if [ "$PROJECT_HOME_OVERRIDE" = "1" ]; then
     export OPENCODE_TEST_HOME="$root"
   fi
