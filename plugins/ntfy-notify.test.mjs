@@ -1,0 +1,261 @@
+// Behavioural test for ntfy-notify.js. Stubs global fetch, drives synthetic
+// OpenCode events through the plugin, and asserts the outgoing ntfy request.
+// No network traffic: fetch never runs for real.
+//
+//   node plugins/ntfy-notify.test.mjs
+
+import assert from "node:assert/strict";
+import * as os from "node:os";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { execFileSync } from "node:child_process";
+
+process.env.OPENCODE_NTFY_TOPIC = "test-topic";
+process.env.OPENCODE_NTFY_SERVER = "https://ntfy.example";
+process.env.OC_WEB_URL = "https://oc.example";
+delete process.env.OPENCODE_NTFY_DISABLED;
+
+const sent = [];
+globalThis.fetch = async (url, init) => {
+  sent.push({ url, headers: init.headers, body: init.body });
+  return { ok: true };
+};
+
+const { default: NtfyNotify } = await import("./ntfy-notify.js");
+
+const results = [];
+function check(name, fn) {
+  try {
+    fn();
+    results.push([true, name]);
+  } catch (err) {
+    results.push([false, `${name}\n    ${err.message}`]);
+  }
+}
+
+// --- fixtures -------------------------------------------------------------
+// A throwaway git repo gives repoLink() a real remote to resolve, exercising
+// the same code path production uses.
+function makeRepo(remote) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ntfy-test-"));
+  execFileSync("git", ["-C", dir, "init", "-q"], { stdio: "ignore" });
+  execFileSync("git", ["-C", dir, "remote", "add", "origin", remote], { stdio: "ignore" });
+  return dir;
+}
+
+const last = () => sent[sent.length - 1];
+const title = () => last().headers.Title;
+const reset = () => (sent.length = 0);
+
+// The plugin's shared state is captured in a module-level const at import time,
+// so it cannot be reset from here — deleting the globalThis key does not rebind
+// it. Permission IDs are deduped and idle notifications debounced per session
+// for the whole process, so every scenario must use fresh IDs.
+// The "u" keeps generated IDs from colliding with the literals used above.
+let seq = 0;
+const uid = (prefix) => `${prefix}-u${++seq}`;
+
+// =========================================================================
+// 1. permission.asked - the actual bug
+// =========================================================================
+{
+  reset();
+  const dir = makeRepo("git@github.com:leoncheng57/opencode-remote-control-and-notifications.git");
+  const hooks = await NtfyNotify({ directory: dir });
+
+  await hooks.event({
+    event: {
+      type: "permission.asked",
+      properties: {
+        id: "perm-1",
+        sessionID: "ses-1",
+        permission: "bash",
+        patterns: ["rm -rf build"],
+        metadata: {},
+        always: [],
+      },
+    },
+  });
+
+  check("permission.asked fires a notification", () => assert.equal(sent.length, 1));
+  check("title carries repo prefix + permission kind", () =>
+    assert.equal(title(), "[opencode...] Approval needed: bash"));
+  check("priority is high", () => assert.equal(last().headers.Priority, "high"));
+  check("body fences the command from patterns[]", () =>
+    assert.match(last().body, /```\nrm -rf build\n```/));
+  check("body keeps the untruncated repo name", () =>
+    assert.match(last().body, /`opencode-remote-control-and-notifications`/));
+  check("click deeplink points at the session", () =>
+    assert.match(last().headers.Click, /\/session\/ses-1$/));
+
+  // Duplicate delivery must not double-notify.
+  await hooks.event({
+    event: {
+      type: "permission.asked",
+      properties: { id: "perm-1", sessionID: "ses-1", permission: "bash", patterns: ["rm -rf build"] },
+    },
+  });
+  check("repeat permission id is deduped", () => assert.equal(sent.length, 1));
+}
+
+// =========================================================================
+// 2. legacy permission.updated - back-compat branch
+// =========================================================================
+{
+  reset();
+  const dir = makeRepo("git@github.com:leoncheng57/opencode-remote-control-and-notifications.git");
+  const hooks = await NtfyNotify({ directory: dir });
+
+  await hooks.event({
+    event: {
+      type: "permission.updated",
+      properties: {
+        id: "perm-old",
+        sessionID: "ses-2",
+        type: "bash",
+        pattern: "git push --force",
+        title: "Run command",
+        metadata: { command: "git push --force" },
+        time: { created: Date.now() },
+      },
+    },
+  });
+
+  check("legacy permission.updated still notifies", () => assert.equal(sent.length, 1));
+  check("legacy payload resolves kind from .type", () =>
+    assert.equal(title(), "[opencode...] Approval needed: bash"));
+  check("legacy payload resolves command", () =>
+    assert.match(last().body, /```\ngit push --force\n```/));
+}
+
+// =========================================================================
+// 3. Repo name derivation + truncation
+// =========================================================================
+{
+  const cases = [
+    ["git@github.com:leoncheng57/opencode-remote-control-and-notifications.git", "opencode..."],
+    ["git@gitlab.com:deepl-org/deepl/clapi-track/helix-hub-ai-tooling-hub.git", "helix-hub-ai..."],
+    ["git@github.com:leoncheng57/leoncheng57.github.io.git", "leoncheng57..."],
+    ["git@git-ssh.deepl.dev:deepl/frontend/main.git", "frontend/main"], // generic leaf keeps parent
+    ["git@git-ssh.deepl.dev:deepl/backend/deployment.git", "deployment"], // short enough, untouched
+  ];
+
+  for (const [remote, expected] of cases) {
+    reset();
+    const dir = makeRepo(remote);
+    const hooks = await NtfyNotify({ directory: dir });
+    await hooks.event({
+      event: {
+        type: "permission.asked",
+        properties: { id: uid("perm"), sessionID: uid("ses"), permission: "read", patterns: ["a.txt"] },
+      },
+    });
+    check(`prefix for ${remote.split(/[:/]/).pop()} -> [${expected}]`, () =>
+      assert.equal(title(), `[${expected}] Approval needed: read`));
+  }
+}
+
+// =========================================================================
+// 4. No git remote -> basename fallback, no crash
+// =========================================================================
+{
+  reset();
+  // Short, fixed leaf name so the expected label is stable and readable
+  // (a random mkdtemp suffix would push it past the truncation budget).
+  const dir = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "ntfy-plain-")), "scratch");
+  fs.mkdirSync(dir);
+  const hooks = await NtfyNotify({ directory: dir });
+  await hooks.event({
+    event: {
+      type: "permission.asked",
+      properties: { id: uid("perm"), sessionID: uid("ses"), permission: "webfetch", patterns: [] },
+    },
+  });
+
+  check("non-repo dir still notifies", () => assert.equal(sent.length, 1));
+  check("non-repo dir does not crash on missing remote", () =>
+    assert.equal(last().headers.Priority, "high"));
+  check("non-repo dir falls back to basename", () =>
+    assert.equal(title(), `[${path.basename(dir)}] Approval needed: webfetch`));
+  check("empty patterns degrades gracefully", () =>
+    assert.match(last().body, /Permission requested\./));
+}
+
+// =========================================================================
+// 4b. Permissions whose detail lives in metadata, not patterns[]
+//     (real shapes lifted from the opencode binary)
+// =========================================================================
+{
+  const dir = makeRepo("git@github.com:leoncheng57/opencode-remote-control-and-notifications.git");
+  const hooks = await NtfyNotify({ directory: dir });
+
+  const metaCases = [
+    ["MCP resource read uses metadata.uri", { server: "notion", uri: "notion://page/abc" }, "notion://page/abc"],
+    ["external_directory uses metadata.filepath", { parentDir: "/etc", filepath: "/etc/hosts" }, "/etc/hosts"],
+    ["falls back to metadata.server when nothing else", { server: "grafana" }, "grafana"],
+  ];
+
+  for (const [name, metadata, expected] of metaCases) {
+    reset();
+    await hooks.event({
+      event: {
+        type: "permission.asked",
+        properties: { id: uid("perm"), sessionID: uid("ses"), permission: "read", patterns: [], metadata, always: [] },
+      },
+    });
+    check(name, () => assert.match(last().body, new RegExp(`\`\`\`\\n${expected.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\n\`\`\``)));
+  }
+}
+
+// =========================================================================
+// 5. Idle + question notifications also carry the prefix
+// =========================================================================
+{
+  reset();
+  const dir = makeRepo("git@gitlab.com:deepl-org/deepl/clapi-track/helix-hub-ai-tooling-hub.git");
+  const hooks = await NtfyNotify({ directory: dir });
+
+  await hooks.event({
+    event: { type: "session.updated", properties: { info: { id: "ses-9", title: "Fix the thing" } } },
+  });
+  await hooks.event({ event: { type: "session.idle", properties: { sessionID: "ses-9" } } });
+
+  check("idle notification fires", () => assert.equal(sent.length, 1));
+  check("idle title carries prefix and session title", () =>
+    assert.equal(title(), "[helix-hub-ai...] Finished: Fix the thing"));
+
+  reset();
+  await hooks["tool.execute.before"](
+    { tool: "question", sessionID: "ses-9", callID: "c1" },
+    { args: { questions: [{ question: "Ship it?", options: [{ label: "Yes" }, { label: "No" }] }] } },
+  );
+
+  check("question notification fires", () => assert.equal(sent.length, 1));
+  check("question title carries prefix", () =>
+    assert.equal(title(), "[helix-hub-ai...] Input needed"));
+  check("question body includes options", () => assert.match(last().body, /- Yes/));
+}
+
+// =========================================================================
+// 6. Title stays ASCII (ntfy headers are ISO-8859-1)
+// =========================================================================
+{
+  reset();
+  const dir = makeRepo("git@github.com:leoncheng57/opencode-remote-control-and-notifications.git");
+  const hooks = await NtfyNotify({ directory: dir });
+  await hooks.event({
+    event: { type: "session.updated", properties: { info: { id: "s", title: "Café — naïve ✨" } } },
+  });
+  await hooks.event({ event: { type: "session.idle", properties: { sessionID: "s" } } });
+
+  check("title is pure ASCII", () => assert.ok(!/[^\x20-\x7E]/.test(title())));
+}
+
+// --- report ---------------------------------------------------------------
+let failed = 0;
+for (const [ok, name] of results) {
+  if (!ok) failed++;
+  console.log(`${ok ? "  ok" : "FAIL"}  ${name}`);
+}
+console.log(`\n${results.length - failed}/${results.length} passed`);
+process.exit(failed ? 1 : 0);

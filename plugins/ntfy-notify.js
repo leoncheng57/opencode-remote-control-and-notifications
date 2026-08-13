@@ -7,6 +7,11 @@
 //  - the agent requests a permission — includes what it wants to run
 //  - the agent asks a question (question tool) — includes the question text
 //
+// Every title is prefixed with a truncated repo name ("[helix-hub-ai...]") so
+// the feed says at a glance which project a notification came from. The name is
+// derived from the git remote, not the directory, because worktree and scratch
+// directory names routinely disagree with the repo they belong to.
+//
 // Notifications carry a Click action (tap to open the session in the web UI)
 // when OC_WEB_URL is set — the `oc-remote web` launcher exports it automatically.
 //
@@ -29,6 +34,7 @@ const STATE_KEY = Symbol.for("opencode.ntfy.notify.state.v2");
 const IDLE_DEBOUNCE_MS = 30_000;
 const MAX_TRACKED = 200;
 const SNIPPET_LEN = 300;
+const REPO_LABEL_BUDGET = 12; // chars of repo name kept in the title prefix
 
 // ---------------------------------------------------------------------------
 // Shared, process-wide state (survives multiple plugin instances)
@@ -138,6 +144,47 @@ function repoLink(directory) {
   }
 }
 
+// Directory names are a poor signal for "which repo is this?": opencode
+// worktrees get codenames (shiny-wolf), cmux scratch dirs get generated names
+// (leoncheng-dev-cmux-166), and checkouts get renamed by hand. The git remote
+// is the only reliable identity, so derive the label from the URL repoLink()
+// already resolved rather than from basename(cwd).
+const GENERIC_REPO_SEGMENTS = new Set(["main", "master", "app", "web", "core", "src", "monorepo"]);
+
+function repoNameFromUrl(url) {
+  if (!url) return null;
+  let segments;
+  try {
+    segments = new URL(url).pathname.split("/").filter(Boolean);
+  } catch (_) {
+    return null;
+  }
+  if (!segments.length) return null;
+  const last = segments[segments.length - 1].replace(/\.git$/, "");
+  if (!last) return null;
+  // "deepl/frontend/main" -> "frontend/main": the leaf alone says nothing.
+  if (GENERIC_REPO_SEGMENTS.has(last.toLowerCase()) && segments.length > 1) {
+    return `${segments[segments.length - 2]}/${last}`;
+  }
+  return last;
+}
+
+function truncateRepo(name, budget = REPO_LABEL_BUDGET) {
+  if (typeof name !== "string") return null;
+  const trimmed = name.trim();
+  if (!trimmed) return null;
+  // Truncating only pays off once it saves more than the "..." it costs.
+  if (trimmed.length <= budget + 3) return trimmed;
+  const head = trimmed.slice(0, budget);
+  const isSep = (c) => c === "-" || c === "." || c === "/";
+  // If the budget lands exactly on a separator, head is already a whole set of
+  // segments ("helix-hub-ai" of "helix-hub-ai-tooling-hub") — keep all of it.
+  if (isSep(trimmed[budget])) return `${head}...`;
+  const boundary = Math.max(head.lastIndexOf("-"), head.lastIndexOf("."), head.lastIndexOf("/"));
+  const cut = boundary > 0 ? head.slice(0, boundary) : head;
+  return `${cut}...`;
+}
+
 function normalizeText(value, max = 1000) {
   if (typeof value !== "string") return null;
   const normalized = value.replace(/\s+/g, " ").trim();
@@ -235,8 +282,16 @@ const NtfyNotify = async (ctx) => {
   if (!topic) return {};
 
   const directory = (ctx && ctx.directory) || process.cwd();
-  const project = path.basename(directory);
   const repoUrl = repoLink(directory); // resolved once per plugin instance
+  // Full name for the body, truncated label for the title prefix. Falls back to
+  // the directory name when there is no git remote (e.g. a plain scratch dir).
+  const project = repoNameFromUrl(repoUrl) || path.basename(directory);
+  const repoLabel = truncateRepo(project);
+
+  // Every notification leads with the repo so the feed is scannable at a glance.
+  function withRepo(title) {
+    return repoLabel ? `[${repoLabel}] ${title}` : title;
+  }
 
   function buildActions(sessionUrl, sessionLabel) {
     const actions = [];
@@ -262,7 +317,7 @@ const NtfyNotify = async (ctx) => {
 
     const link = sessionLink(key);
     publish(topic, {
-      title: `Finished: ${title || "session"}`,
+      title: withRepo(`Finished: ${title || "session"}`),
       body,
       priority: "default",
       tags: "white_check_mark",
@@ -272,7 +327,11 @@ const NtfyNotify = async (ctx) => {
   }
 
   function notifyPermission(props) {
-    const p = props.permission || props.info || props || {};
+    // v1 nested the request under .permission/.info; v2 sends it flat and uses
+    // .permission for the tool NAME (a string). Only unwrap actual objects,
+    // otherwise `p` becomes the string "bash" and every field read is undefined.
+    const container = (value) => (value && typeof value === "object" ? value : null);
+    const p = container(props.permission) || container(props.info) || props || {};
     const id = p.id || props.id;
     if (id && state.notifiedPermissions.has(id)) return;
     if (id) {
@@ -282,19 +341,28 @@ const NtfyNotify = async (ctx) => {
       }
     }
     const sessionId = p.sessionID || props.sessionID;
-    const command = snippet(p.metadata && p.metadata.command);
-    const what =
-      snippet(p.title) ||
-      snippet(p.pattern) ||
-      command ||
-      snippet(p.metadata && p.metadata.description) ||
-      snippet(p.type) ||
-      "Permission requested.";
-    const detail = command && command !== what ? `${what}\n\n\`\`\`\n${command}\n\`\`\`` : command ? `\`\`\`\n${command}\n\`\`\`` : what;
+
+    // opencode >= 1.18 (v2): { permission, patterns[] }. Older builds sent
+    // { type, pattern, title }. Read v2 first, then fall back.
+    const kind = snippet(p.permission) || snippet(p.type);
+    // patterns[] covers most tools, but some permissions carry the useful
+    // detail only in metadata (MCP resource reads use {server, uri};
+    // external_directory uses {filepath, parentDir} — note lowercase "p").
+    const md = (p.metadata && typeof p.metadata === "object" ? p.metadata : null) || {};
+    const command =
+      snippet(Array.isArray(p.patterns) ? p.patterns[0] : null) ||
+      snippet(md.command) ||
+      snippet(md.uri) ||
+      snippet(md.filepath) ||
+      snippet(p.pattern) || // v1
+      snippet(p.title) || // v1
+      snippet(md.description) ||
+      snippet(md.server);
+    const detail = command ? `\`\`\`\n${command}\n\`\`\`` : "Permission requested.";
 
     const link = sessionLink(sessionId);
     publish(topic, {
-      title: "Approval needed",
+      title: withRepo(kind ? `Approval needed: ${kind}` : "Approval needed"),
       body: [detail, contextLine(project)].join("\n\n"),
       priority: "high",
       tags: "closed_lock_with_key",
@@ -334,12 +402,11 @@ const NtfyNotify = async (ctx) => {
             notifyIdle(props.sessionID || props.sessionId);
           }
           break;
-        case "permission.updated": {
-          const p = props.permission || props.info || props;
-          const completed = p && p.time && p.time.completed;
-          if (!completed) notifyPermission(props);
+        // opencode >= 1.18 renamed this event; keep the old name for older builds.
+        case "permission.asked":
+        case "permission.updated":
+          notifyPermission(props);
           break;
-        }
         default:
           break;
       }
@@ -349,7 +416,7 @@ const NtfyNotify = async (ctx) => {
       const args = (output && output.args) || input.args;
       const link = sessionLink(input.sessionID);
       publish(topic, {
-        title: "Input needed",
+        title: withRepo("Input needed"),
         body: [
           extractQuestion(args) || "The agent is asking for your input.",
           contextLine(project),
