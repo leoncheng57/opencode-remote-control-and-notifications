@@ -156,7 +156,8 @@ const uid = (prefix) => `${prefix}-u${++seq}`;
 }
 
 // =========================================================================
-// 4. No git remote -> basename fallback, no crash
+// 4. No git remote -> no title prefix (a directory name is not a repo),
+//    but the body still names the directory
 // =========================================================================
 {
   reset();
@@ -175,8 +176,10 @@ const uid = (prefix) => `${prefix}-u${++seq}`;
   check("non-repo dir still notifies", () => assert.equal(sent.length, 1));
   check("non-repo dir does not crash on missing remote", () =>
     assert.equal(last().headers.Priority, "high"));
-  check("non-repo dir falls back to basename", () =>
-    assert.equal(title(), `[${path.basename(dir)}] Approval needed: webfetch`));
+  check("non-repo dir gets NO title prefix", () =>
+    assert.equal(title(), "Approval needed: webfetch"));
+  check("non-repo dir still names the directory in the body", () =>
+    assert.match(last().body, new RegExp(`\`${path.basename(dir)}\``)));
   check("empty patterns degrades gracefully", () =>
     assert.match(last().body, /Permission requested\./));
 }

@@ -283,12 +283,15 @@ const NtfyNotify = async (ctx) => {
 
   const directory = (ctx && ctx.directory) || process.cwd();
   const repoUrl = repoLink(directory); // resolved once per plugin instance
-  // Full name for the body, truncated label for the title prefix. Falls back to
-  // the directory name when there is no git remote (e.g. a plain scratch dir).
-  const project = repoNameFromUrl(repoUrl) || path.basename(directory);
-  const repoLabel = truncateRepo(project);
+  const repoName = repoNameFromUrl(repoUrl);
+  // The body always names something; the directory is a fine last resort there.
+  const project = repoName || path.basename(directory);
+  // The title prefix, however, is deliberately repo-only. Labelling a non-repo
+  // directory would read as a repo name that does not exist ("[bsjl]" for $HOME),
+  // so an absent prefix is the honest signal for "not in a git repo".
+  const repoLabel = repoName ? truncateRepo(repoName) : null;
 
-  // Every notification leads with the repo so the feed is scannable at a glance.
+  // Repo-scoped notifications lead with the repo so the feed is scannable.
   function withRepo(title) {
     return repoLabel ? `[${repoLabel}] ${title}` : title;
   }
