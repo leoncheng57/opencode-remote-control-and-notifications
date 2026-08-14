@@ -1,0 +1,40 @@
+# ntfy server configuration -- selfhost PILOT.
+# Docs: https://docs.ntfy.sh/config/
+
+# Public-facing base URL of this server. Must EXACTLY match the server URL
+# entered in the iPhone ntfy app ("Default Server"), including scheme and port.
+# This is the Tailscale IP of this Mac; the phone must be on the tailnet.
+base-url: "http://100.78.52.59:8093"
+
+# REQUIRED for instant iOS delivery. iOS apps cannot keep a background
+# connection open, so for every message published here, ntfy sends a
+# content-free "poke" via ntfy.sh, which forwards it to APNs to wake the app.
+# Only the message ID leaves the tailnet; message CONTENT stays local.
+upstream-base-url: "https://ntfy.sh"
+
+# SQLite message cache. Persists messages across restarts and enables
+# "since=" polling / delivery to clients that were offline.
+# Path is inside the container; mapped to ./data on the host.
+cache-file: /var/cache/ntfy/cache.db
+
+# How long messages are kept in the cache (168h = 7 days).
+cache-duration: "168h"
+
+# Expose Prometheus metrics at /metrics (e.g. ntfy_messages_published).
+enable-metrics: true
+
+# ------------------------------------------------------------------
+# HARDENING (commented out for the pilot; the tailnet-only port bind
+# in docker-compose.yml is the security boundary for now).
+# To enable auth later:
+#
+# auth-file: /var/cache/ntfy/auth.db          # user/token database (SQLite)
+# auth-default-access: "deny-all"             # deny everything unless granted
+#
+# Then create a user + access + token inside the container:
+#   docker compose exec ntfy ntfy user add --role=user phone
+#   docker compose exec ntfy ntfy access phone "*" read-write
+#   docker compose exec ntfy ntfy token add phone
+# Publish with:  curl -H "Authorization: Bearer <token>" -d msg <url>/<topic>
+# And set the token in the iPhone ntfy app under the server's user settings.
+# ------------------------------------------------------------------

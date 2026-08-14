@@ -1,0 +1,27 @@
+# Self-hosted ntfy server -- PILOT ONLY.
+# Bound exclusively to the Tailscale IP (100.78.52.59); never 0.0.0.0.
+# The tailnet bind is the security boundary (same model as oc-remote web).
+services:
+  ntfy:
+    image: binwiederhier/ntfy
+    container_name: selfhost-ntfy
+    command: serve
+    # Tailscale IP bind ONLY. Do not change to 0.0.0.0 or remove the IP.
+    ports:
+      - "100.78.52.59:8093:80"
+    volumes:
+      # Server configuration (read-only)
+      - ./server.yml:/etc/ntfy/server.yml:ro
+      # Message cache + attachment storage (gitignored runtime data)
+      - ./data:/var/cache/ntfy
+    environment:
+      - TZ=UTC
+    restart: unless-stopped
+    # Run an init process (PID 1) so signals/zombies are handled correctly
+    init: true
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --tries=1 -O - http://localhost:80/v1/health | grep -Eo '\"healthy\"\\s*:\\s*true' || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s

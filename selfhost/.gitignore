@@ -1,0 +1,2 @@
+# Runtime data (ntfy message cache, attachments) -- never commit
+data/
