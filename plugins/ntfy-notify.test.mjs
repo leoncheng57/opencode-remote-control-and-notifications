@@ -15,6 +15,12 @@ process.env.OPENCODE_NTFY_SERVER = "https://ntfy.example";
 process.env.OC_WEB_URL = "https://oc.example";
 delete process.env.OPENCODE_NTFY_DISABLED;
 
+// Redirect the home directory to a sandbox so the plugin's mute file and send
+// log (~/.config/opencode/ntfy-mute, ntfy-log.jsonl) never touch the real one.
+// os.homedir() reads $HOME on every call, so this applies to all sends below.
+const fakeHome = fs.mkdtempSync(path.join(os.tmpdir(), "ntfy-home-"));
+process.env.HOME = fakeHome;
+
 const sent = [];
 globalThis.fetch = async (url, init) => {
   sent.push({ url, headers: init.headers, body: init.body });
@@ -46,6 +52,31 @@ function makeRepo(remote) {
 const last = () => sent[sent.length - 1];
 const title = () => last().headers.Title;
 const reset = () => (sent.length = 0);
+
+// --- mute + send-log fixtures ----------------------------------------------
+const cfgDir = path.join(fakeHome, ".config", "opencode");
+const muteFile = path.join(cfgDir, "ntfy-mute");
+const logFile = path.join(cfgDir, "ntfy-log.jsonl");
+const setMute = (content) => {
+  fs.mkdirSync(cfgDir, { recursive: true });
+  fs.writeFileSync(muteFile, content);
+};
+const clearMute = () => fs.rmSync(muteFile, { force: true });
+const resetLog = () => fs.rmSync(logFile, { force: true });
+const readLog = () => {
+  try {
+    return fs
+      .readFileSync(logFile, "utf8")
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line));
+  } catch (_) {
+    return [];
+  }
+};
+// "sent"/"failed" log lines are written after the fetch promise settles;
+// yield the event loop so they land before assertions run.
+const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 // The plugin's shared state is captured in a module-level const at import time,
 // so it cannot be reset from here — deleting the globalThis key does not rebind
@@ -252,6 +283,183 @@ const uid = (prefix) => `${prefix}-u${++seq}`;
   await hooks.event({ event: { type: "session.idle", properties: { sessionID: "s" } } });
 
   check("title is pure ASCII", () => assert.ok(!/[^\x20-\x7E]/.test(title())));
+}
+
+// =========================================================================
+// 7. Send log: every attempt appends a JSONL line with the contract schema
+//    {"ts","type","title","status"} — nothing more, nothing less.
+// =========================================================================
+{
+  reset();
+  resetLog();
+  clearMute();
+  const dir = makeRepo("git@github.com:leoncheng57/opencode-remote-control-and-notifications.git");
+  const hooks = await NtfyNotify({ directory: dir });
+
+  await hooks.event({
+    event: {
+      type: "permission.asked",
+      properties: { id: uid("perm"), sessionID: uid("ses"), permission: "bash", patterns: ["make deploy"] },
+    },
+  });
+  await flush();
+
+  const entries = readLog();
+  check("sent notification appends one log line", () => assert.equal(entries.length, 1));
+  check("log line has exactly the contract fields", () =>
+    assert.deepEqual(Object.keys(entries[0]).sort(), ["status", "title", "ts", "type"]));
+  check("log ts is valid ISO8601", () => {
+    const d = new Date(entries[0].ts);
+    assert.ok(!Number.isNaN(d.getTime()));
+    assert.equal(d.toISOString(), entries[0].ts);
+  });
+  check("log type is permission", () => assert.equal(entries[0].type, "permission"));
+  check("log title is the full untruncated title", () =>
+    assert.equal(entries[0].title, "[opencode...] Approval needed: bash"));
+  check("log status is sent", () => assert.equal(entries[0].status, "sent"));
+
+  // idle and question attempts log their own types
+  resetLog();
+  await hooks.event({
+    event: { type: "session.updated", properties: { info: { id: "ses-log-idle", title: "Log me" } } },
+  });
+  await hooks.event({ event: { type: "session.idle", properties: { sessionID: "ses-log-idle" } } });
+  await hooks["tool.execute.before"](
+    { tool: "question", sessionID: "ses-log-idle", callID: "c-log" },
+    { args: { questions: [{ question: "Log this?" }] } },
+  );
+  await flush();
+  check("idle and question attempts are logged with their types", () =>
+    assert.deepEqual(readLog().map((e) => [e.type, e.status]), [
+      ["idle", "sent"],
+      ["question", "sent"],
+    ]));
+}
+
+// =========================================================================
+// 8. Mute file: present -> all notification types suppressed, still logged
+// =========================================================================
+{
+  reset();
+  resetLog();
+  const dir = makeRepo("git@github.com:leoncheng57/opencode-remote-control-and-notifications.git");
+  const hooks = await NtfyNotify({ directory: dir });
+
+  setMute(""); // empty file = muted indefinitely
+  await hooks.event({
+    event: {
+      type: "permission.asked",
+      properties: { id: uid("perm"), sessionID: uid("ses"), permission: "bash", patterns: ["rm -rf /"] },
+    },
+  });
+  await hooks.event({
+    event: { type: "session.updated", properties: { info: { id: "ses-mute", title: "Muted work" } } },
+  });
+  await hooks.event({ event: { type: "session.idle", properties: { sessionID: "ses-mute" } } });
+  await hooks["tool.execute.before"](
+    { tool: "question", sessionID: "ses-mute", callID: "c-mute" },
+    { args: { questions: [{ question: "Anyone there?" }] } },
+  );
+  await flush();
+
+  check("empty mute file suppresses all notification types", () => assert.equal(sent.length, 0));
+  check("muted attempts are still logged", () =>
+    assert.deepEqual(readLog().map((e) => [e.type, e.status]), [
+      ["permission", "muted"],
+      ["idle", "muted"],
+      ["question", "muted"],
+    ]));
+  check("muted log lines keep the contract schema", () =>
+    assert.deepEqual(Object.keys(readLog()[0]).sort(), ["status", "title", "ts", "type"]));
+  check("muted log line carries the full title", () =>
+    assert.equal(readLog()[0].title, "[opencode...] Approval needed: bash"));
+
+  // Future epoch mute also suppresses.
+  reset();
+  setMute(`${Math.floor(Date.now() / 1000) + 3600}\n`);
+  await hooks.event({
+    event: {
+      type: "permission.asked",
+      properties: { id: uid("perm"), sessionID: uid("ses"), permission: "read", patterns: ["a.txt"] },
+    },
+  });
+  check("future-epoch mute suppresses", () => assert.equal(sent.length, 0));
+
+  // Unparseable content: the file's presence still means "quiet, please".
+  reset();
+  setMute("soon-ish\n");
+  await hooks.event({
+    event: {
+      type: "permission.asked",
+      properties: { id: uid("perm"), sessionID: uid("ses"), permission: "read", patterns: ["b.txt"] },
+    },
+  });
+  check("non-integer mute file suppresses", () => assert.equal(sent.length, 0));
+
+  // Toggle applies instantly: removing the file re-enables sends, no restart.
+  reset();
+  clearMute();
+  await hooks.event({
+    event: {
+      type: "permission.asked",
+      properties: { id: uid("perm"), sessionID: uid("ses"), permission: "read", patterns: ["c.txt"] },
+    },
+  });
+  check("removing the mute file re-enables sends immediately", () => assert.equal(sent.length, 1));
+}
+
+// =========================================================================
+// 9. Expired mute: treated as unmuted, stale file cleaned up
+// =========================================================================
+{
+  reset();
+  resetLog();
+  const dir = makeRepo("git@github.com:leoncheng57/opencode-remote-control-and-notifications.git");
+  const hooks = await NtfyNotify({ directory: dir });
+
+  setMute(`${Math.floor(Date.now() / 1000) - 60}\n`); // expired a minute ago
+  await hooks.event({
+    event: {
+      type: "permission.asked",
+      properties: { id: uid("perm"), sessionID: uid("ses"), permission: "bash", patterns: ["ls"] },
+    },
+  });
+  await flush();
+
+  check("expired mute is ignored (notification sends)", () => assert.equal(sent.length, 1));
+  check("expired mute file is deleted", () => assert.ok(!fs.existsSync(muteFile)));
+  check("expired-mute send is logged as sent", () =>
+    assert.deepEqual(readLog().map((e) => e.status), ["sent"]));
+}
+
+// =========================================================================
+// 10. Failed publish is logged as "failed" and never throws
+// =========================================================================
+{
+  reset();
+  resetLog();
+  clearMute();
+  const dir = makeRepo("git@github.com:leoncheng57/opencode-remote-control-and-notifications.git");
+  const hooks = await NtfyNotify({ directory: dir });
+
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async () => {
+    throw new Error("network down");
+  };
+  try {
+    await hooks.event({
+      event: {
+        type: "permission.asked",
+        properties: { id: uid("perm"), sessionID: uid("ses"), permission: "bash", patterns: ["true"] },
+      },
+    });
+    await flush();
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+
+  check("failed fetch is logged as failed", () =>
+    assert.deepEqual(readLog().map((e) => [e.type, e.status]), [["permission", "failed"]]));
 }
 
 // --- report ---------------------------------------------------------------

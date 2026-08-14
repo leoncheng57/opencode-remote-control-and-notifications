@@ -21,6 +21,17 @@
 // Server defaults to https://ntfy.sh, override with OPENCODE_NTFY_SERVER.
 // Disable entirely with OPENCODE_NTFY_DISABLED=1.
 //
+// Mute: ~/.config/opencode/ntfy-mute is checked at SEND TIME on every
+// notification so toggles apply instantly across all running processes.
+//  - file absent            -> send normally
+//  - file present, empty    -> muted indefinitely
+//  - first line = epoch sec -> muted until that time (stale file is deleted)
+//
+// Send log: every notification attempt appends one JSON line to
+// ~/.config/opencode/ntfy-log.jsonl:
+//   {"ts":"<ISO8601>","type":"idle|permission|question","title":"...","status":"sent|muted|failed"}
+// This schema is a contract with `oc-remote notif` history — do not change it.
+//
 // IMPORTANT: no "install once" guard. `opencode web` creates one plugin
 // instance per project directory, each with its own event bus, so hooks must
 // register for every instance. Shared state lives on globalThis instead.
@@ -205,7 +216,54 @@ function formatDuration(ms) {
   return `${m}m ${s % 60}s`;
 }
 
-function publish(topic, { title, body, priority = "default", tags = "", click = null, actions = [] }) {
+function configDir() {
+  return path.join(os.homedir(), ".config", "opencode");
+}
+
+// Mute is re-read on every send: a cheap fs read that lets `oc-remote notif
+// mute/unmute` take effect instantly in every running OpenCode process.
+function isMuted() {
+  const file = path.join(configDir(), "ntfy-mute");
+  let raw;
+  try {
+    raw = fs.readFileSync(file, "utf8");
+  } catch (_) {
+    return false; // absent -> not muted
+  }
+  const firstLine = raw.split("\n", 1)[0].trim();
+  if (!firstLine) return true; // present and empty -> muted indefinitely
+  const until = Number.parseInt(firstLine, 10);
+  // A present-but-unparseable file still signals "the user asked for quiet".
+  if (!Number.isFinite(until)) return true;
+  if (Date.now() < until * 1000) return true;
+  try {
+    fs.unlinkSync(file); // expired -> unmuted; clean up the stale file
+  } catch (_) {}
+  return false;
+}
+
+// Append-only send log. Must never throw or block a send: any fs error is
+// swallowed so a broken log can't take notifications down with it.
+// Schema contract with `oc-remote notif`: {ts, type, title, status} exactly.
+function logAttempt(type, title, status) {
+  try {
+    const dir = configDir();
+    fs.mkdirSync(dir, { recursive: true });
+    const line = JSON.stringify({
+      ts: new Date().toISOString(),
+      type,
+      title: String(title), // full untruncated title, not the ASCII header
+      status,
+    });
+    fs.appendFileSync(path.join(dir, "ntfy-log.jsonl"), `${line}\n`);
+  } catch (_) {}
+}
+
+function publish(topic, { type, title, body, priority = "default", tags = "", click = null, actions = [] }) {
+  if (isMuted()) {
+    logAttempt(type, title, "muted");
+    return;
+  }
   const headers = {
     Title: asciiHeader(title),
     Priority: priority,
@@ -221,7 +279,9 @@ function publish(topic, { title, body, priority = "default", tags = "", click = 
     // Labels must stay comma/semicolon-free: they delimit ntfy Actions fields.
     .map((a) => `view, ${asciiHeader(a.label).replaceAll(",", "").replaceAll(";", "")}, ${a.url}`);
   if (buttons.length) headers.Actions = buttons.join("; ");
-  fetch(`${serverBase()}/${topic}`, { method: "POST", headers, body }).catch(() => {});
+  fetch(`${serverBase()}/${topic}`, { method: "POST", headers, body })
+    .then((res) => logAttempt(type, title, res && res.ok === false ? "failed" : "sent"))
+    .catch(() => logAttempt(type, title, "failed"));
 }
 
 function contextLine(project, extra = null) {
@@ -320,6 +380,7 @@ const NtfyNotify = async (ctx) => {
 
     const link = sessionLink(key);
     publish(topic, {
+      type: "idle",
       title: withRepo(`Finished: ${title || "session"}`),
       body,
       priority: "default",
@@ -365,6 +426,7 @@ const NtfyNotify = async (ctx) => {
 
     const link = sessionLink(sessionId);
     publish(topic, {
+      type: "permission",
       title: withRepo(kind ? `Approval needed: ${kind}` : "Approval needed"),
       body: [detail, contextLine(project)].join("\n\n"),
       priority: "high",
@@ -419,6 +481,7 @@ const NtfyNotify = async (ctx) => {
       const args = (output && output.args) || input.args;
       const link = sessionLink(input.sessionID);
       publish(topic, {
+        type: "question",
         title: withRepo("Input needed"),
         body: [
           extractQuestion(args) || "The agent is asking for your input.",
