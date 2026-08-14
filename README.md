@@ -97,6 +97,38 @@ Knobs (env vars, read by the plugin):
 - `OPENCODE_NTFY_SERVER` — self-hosted ntfy instance
 - `OPENCODE_NTFY_DISABLED=1` — kill switch
 
+## Notifications control
+
+`oc-remote notif` manages pushes without touching env vars or the plugin:
+
+```bash
+oc-remote notif off            # mute indefinitely
+oc-remote notif off 2h30m      # mute with auto-expiry (30m, 1h, 2h30m, 1d, ...)
+oc-remote notif on             # unmute
+oc-remote notif status         # enabled/muted + expiry countdown, topic, server
+oc-remote notif history        # recent pushes on the topic (ntfy caches ~12h)
+oc-remote notif history -n 5   # limit rows (default 20, newest last)
+oc-remote notif history --today  # per-type/per-status counts since midnight
+oc-remote notif test           # test push (skipped with a notice while muted)
+```
+
+Details:
+
+- **Muting** writes `~/.config/opencode/ntfy-mute`. Contract (shared with the
+  plugin): file absent = enabled; present and empty = muted indefinitely;
+  first line an integer epoch = muted until then (expired = enabled again).
+  `notif test` honors the mute; the plugin is expected to as well.
+- **History** polls `NTFY_SERVER/<topic>/json?poll=1` and renders local time,
+  title, priority (only when not default), and tags. With `--today` it prefers
+  the plugin's local log `~/.config/opencode/ntfy-log.jsonl`
+  (`{"ts":...,"type":"idle|permission|question","title":...,"status":"sent|muted|failed"}`
+  per line) and summarizes counts since local midnight, falling back to the
+  topic poll if the log is missing.
+- Every `history` run ends with your anonymous per-IP ntfy quota
+  (`v1/account`): messages used / daily limit / remaining, and the time until
+  the reset at midnight UTC.
+- `oc-remote notify-test` remains as an alias for `oc-remote notif test`.
+
 ## Security model
 
 - **The web server has no password.** That is deliberate and safe *only*

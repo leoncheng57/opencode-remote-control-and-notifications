@@ -10,6 +10,8 @@ NTFY_SERVER="${NTFY_SERVER:-https://ntfy.sh}"
 PROJECT_HOME_OVERRIDE="${PROJECT_HOME_OVERRIDE:-1}"
 TOPIC_FILE="$HOME/.config/opencode/ntfy-topic"
 WEB_URL_FILE="$HOME/.config/opencode/oc-web-url"
+MUTE_FILE="$HOME/.config/opencode/ntfy-mute"
+NTFY_LOG_FILE="$HOME/.config/opencode/ntfy-log.jsonl"
 
 usage() {
   cat <<'EOF'
@@ -18,7 +20,10 @@ oc-remote - remote OpenCode control via Tailscale with ntfy notifications
 Usage:
   oc-remote web [serve-dir]                   Start OpenCode web (tailnet only)
   oc-remote link <project-dir> [session-id]   Print a phone deep link and QR
-  oc-remote notify-test                       Send a test push notification
+  oc-remote notif <on|off|status|history|test>
+                                              Notification controls (mute,
+                                              status, history, test push)
+  oc-remote notify-test                       Alias for `oc-remote notif test`
   oc-remote topic [--url|--qr]                Reveal your ntfy topic
   oc-remote help                              Show this help
 
@@ -55,6 +60,70 @@ tailscale_ip() {
 
 b64url() {
   printf '%s' "$1" | base64 | tr '+/' '-_' | tr -d '='
+}
+
+# Parse a duration like 30m, 1h, 2h30m, 1d into seconds. Prints seconds, or
+# returns 1 if the input is not a valid duration.
+parse_duration() {
+  local rest="$1" total=0 num unit
+  [[ "$rest" =~ ^([0-9]+[dhms])+$ ]] || return 1
+  while [[ "$rest" =~ ^([0-9]+)([dhms])(.*)$ ]]; do
+    num="${BASH_REMATCH[1]}"
+    unit="${BASH_REMATCH[2]}"
+    rest="${BASH_REMATCH[3]}"
+    case "$unit" in
+      d) total=$((total + num * 86400)) ;;
+      h) total=$((total + num * 3600)) ;;
+      m) total=$((total + num * 60)) ;;
+      s) total=$((total + num)) ;;
+    esac
+  done
+  printf '%s\n' "$total"
+}
+
+# Format a number of seconds as e.g. "1d 2h 3m 4s" (largest units only when nonzero).
+fmt_duration() {
+  local s="$1" d h m out=""
+  d=$((s / 86400)); s=$((s % 86400))
+  h=$((s / 3600));  s=$((s % 3600))
+  m=$((s / 60));    s=$((s % 60))
+  [ "$d" -gt 0 ] && out="${d}d "
+  [ "$h" -gt 0 ] && out="${out}${h}h "
+  [ "$m" -gt 0 ] && out="${out}${m}m "
+  if [ "$s" -gt 0 ] || [ -z "$out" ]; then
+    out="${out}${s}s"
+  fi
+  printf '%s\n' "${out% }"
+}
+
+epoch_to_local() {
+  python3 -c 'import sys, time; print(time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(int(sys.argv[1]))))' "$1"
+}
+
+# Mute-file contract (shared with the ntfy-notify plugin — do not change):
+#   file absent                       -> notifications enabled
+#   file present, empty               -> muted indefinitely
+#   file present, first line = epoch  -> muted until then (expired = enabled)
+# Prints one of: "enabled", "muted", "muted-until <epoch>".
+mute_state() {
+  local line now
+  [ -f "$MUTE_FILE" ] || { echo "enabled"; return; }
+  line="$(head -n1 "$MUTE_FILE" 2>/dev/null || true)"
+  if [ -z "$line" ]; then
+    echo "muted"
+    return
+  fi
+  if [[ "$line" =~ ^[0-9]+$ ]]; then
+    now="$(date +%s)"
+    if [ "$now" -ge "$line" ]; then
+      echo "enabled"
+    else
+      echo "muted-until $line"
+    fi
+  else
+    # Unparseable first line: fail safe (treat as muted indefinitely).
+    echo "muted"
+  fi
 }
 
 cmd_web_help() {
@@ -153,24 +222,311 @@ cmd_link() {
   fi
 }
 
-cmd_notify_test_help() {
+cmd_notif_help() {
   cat <<'EOF'
-Usage: oc-remote notify-test
+Usage: oc-remote notif <subcommand>
 
-Send a high-priority test push to your configured ntfy topic.
+Control push notifications:
+  oc-remote notif off [duration]     Mute (no duration = indefinitely; 30m, 1h, 2h30m, 1d)
+  oc-remote notif on                 Unmute (remove the mute file)
+  oc-remote notif status             Show enabled/muted, expiry, topic, server
+  oc-remote notif history [-n N] [--today]
+                                     Show recent notifications and quota usage
+  oc-remote notif test               Send a test push (honors the mute)
+
+Run `oc-remote notif <subcommand> --help` for details.
 EOF
 }
 
-cmd_notify_test() {
+cmd_notif_off_help() {
+  cat <<'EOF'
+Usage: oc-remote notif off [duration]
+
+Mute notifications by creating ~/.config/opencode/ntfy-mute.
+Without a duration the mute lasts until `oc-remote notif on`.
+With a duration (e.g. 30m, 1h, 2h30m, 1d) the mute expires automatically.
+EOF
+}
+
+cmd_notif_off() {
   if [ "${1:-}" = "--help" ] || [ "${1:-}" = "-h" ]; then
-    cmd_notify_test_help
+    cmd_notif_off_help
+    return
+  fi
+  if [ $# -gt 1 ]; then
+    cmd_notif_off_help >&2
+    exit 1
+  fi
+  local seconds until
+  mkdir -p "$(dirname "$MUTE_FILE")"
+  if [ $# -eq 0 ]; then
+    : > "$MUTE_FILE"
+    echo "notifications muted indefinitely (oc-remote notif on to unmute)"
+    return
+  fi
+  if ! seconds="$(parse_duration "$1")"; then
+    echo "error: invalid duration: $1 (expected e.g. 30m, 1h, 2h30m, 1d)" >&2
+    exit 1
+  fi
+  until=$(( $(date +%s) + seconds ))
+  printf '%s\n' "$until" > "$MUTE_FILE"
+  echo "notifications muted for $(fmt_duration "$seconds") (until $(epoch_to_local "$until"))"
+}
+
+cmd_notif_on_help() {
+  cat <<'EOF'
+Usage: oc-remote notif on
+
+Unmute notifications by removing ~/.config/opencode/ntfy-mute.
+EOF
+}
+
+cmd_notif_on() {
+  if [ "${1:-}" = "--help" ] || [ "${1:-}" = "-h" ]; then
+    cmd_notif_on_help
     return
   fi
   if [ $# -gt 0 ]; then
-    cmd_notify_test_help >&2
+    cmd_notif_on_help >&2
     exit 1
   fi
-  local topic
+  if [ -f "$MUTE_FILE" ]; then
+    rm -f "$MUTE_FILE"
+    echo "notifications enabled (mute file removed)"
+  else
+    echo "notifications already enabled (no mute file)"
+  fi
+}
+
+cmd_notif_status_help() {
+  cat <<'EOF'
+Usage: oc-remote notif status
+
+Show whether notifications are enabled or muted (with expiry countdown),
+plus the configured ntfy topic and server.
+EOF
+}
+
+cmd_notif_status() {
+  if [ "${1:-}" = "--help" ] || [ "${1:-}" = "-h" ]; then
+    cmd_notif_status_help
+    return
+  fi
+  if [ $# -gt 0 ]; then
+    cmd_notif_status_help >&2
+    exit 1
+  fi
+  local state topic until remaining
+  state="$(mute_state)"
+  case "$state" in
+    enabled)
+      echo "notifications : enabled"
+      ;;
+    muted)
+      echo "notifications : muted indefinitely (oc-remote notif on to unmute)"
+      ;;
+    muted-until\ *)
+      until="${state#muted-until }"
+      remaining=$(( until - $(date +%s) ))
+      echo "notifications : muted, expires in $(fmt_duration "$remaining") (at $(epoch_to_local "$until"))"
+      ;;
+  esac
+  if [ -f "$TOPIC_FILE" ]; then
+    topic="$(cat "$TOPIC_FILE")"
+    echo "topic         : $topic"
+  else
+    echo "topic         : NOT CONFIGURED (run install.sh)"
+  fi
+  echo "server        : $NTFY_SERVER"
+}
+
+cmd_notif_history_help() {
+  cat <<'EOF'
+Usage: oc-remote notif history [-n N] [--today]
+
+Show recent notifications on your ntfy topic (server caches ~12h) as a
+table: local time, title, priority (when not default), tags.
+
+  -n N      Limit to N rows (default 20, newest last)
+  --today   Prefer the local plugin log (~/.config/opencode/ntfy-log.jsonl)
+            and show per-type / per-status counts since local midnight.
+            Falls back to the topic poll if the log is missing.
+
+Always ends with your anonymous ntfy.sh quota (per-IP daily message limit).
+EOF
+}
+
+cmd_notif_history() {
+  local n=20 today=0 topic poll_data account_json
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --help|-h) cmd_notif_history_help; return ;;
+      -n)
+        if [ $# -lt 2 ] || ! [[ "$2" =~ ^[0-9]+$ ]]; then
+          echo "error: -n requires a positive integer" >&2
+          exit 1
+        fi
+        n="$2"
+        shift 2
+        ;;
+      --today) today=1; shift ;;
+      *)
+        cmd_notif_history_help >&2
+        exit 1
+        ;;
+    esac
+  done
+
+  if [ "$today" -eq 1 ] && [ -f "$NTFY_LOG_FILE" ]; then
+    # Log schema contract (one JSON object per line, written by the plugin):
+    #   {"ts":"ISO8601","type":"idle|permission|question","title":"...","status":"sent|muted|failed"}
+    python3 - "$NTFY_LOG_FILE" "$n" <<'PY'
+import json, sys, datetime
+
+path, n = sys.argv[1], int(sys.argv[2])
+midnight = datetime.datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+rows = []
+with open(path) as f:
+    for line in f:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            e = json.loads(line)
+            ts = datetime.datetime.fromisoformat(str(e.get("ts", "")).replace("Z", "+00:00"))
+        except (ValueError, TypeError):
+            continue
+        if ts.tzinfo is not None:
+            ts = ts.astimezone().replace(tzinfo=None)
+        if ts < midnight:
+            continue
+        rows.append((ts, str(e.get("type", "?")), str(e.get("title", "")), str(e.get("status", "?"))))
+
+rows.sort(key=lambda r: r[0])
+print(f"today (since {midnight:%Y-%m-%d %H:%M}, from local plugin log):")
+if not rows:
+    print("  no notifications logged today")
+else:
+    by_type, by_status = {}, {}
+    for _, typ, _, status in rows:
+        by_type[typ] = by_type.get(typ, 0) + 1
+        by_status[status] = by_status.get(status, 0) + 1
+    fmt = lambda d: ", ".join(f"{k}: {v}" for k, v in sorted(d.items()))
+    print(f"  total {len(rows)}  |  by type: {fmt(by_type)}  |  by status: {fmt(by_status)}")
+    print()
+    shown = rows[-n:]
+    headers = ("time", "type", "title", "status")
+    table = [(f"{ts:%H:%M:%S}", typ, title[:60], status) for ts, typ, title, status in shown]
+    widths = [max(len(headers[i]), max((len(r[i]) for r in table), default=0)) for i in range(4)]
+    print("  " + "  ".join(h.ljust(widths[i]) for i, h in enumerate(headers)))
+    for r in table:
+        print("  " + "  ".join(r[i].ljust(widths[i]) for i in range(4)))
+PY
+  else
+    topic="$(require_topic)"
+    if [ "$today" -eq 1 ]; then
+      echo "note: $NTFY_LOG_FILE not found; falling back to topic poll" >&2
+    fi
+    poll_data="$(curl -s "$NTFY_SERVER/$topic/json?poll=1" || true)"
+    POLL_DATA="$poll_data" python3 - "$n" <<'PY'
+import json, os, sys, datetime
+
+n = int(sys.argv[1])
+msgs = []
+for line in os.environ.get("POLL_DATA", "").splitlines():
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        m = json.loads(line)
+    except ValueError:
+        continue
+    if m.get("event", "message") != "message":
+        continue
+    msgs.append(m)
+
+msgs.sort(key=lambda m: m.get("time", 0))
+msgs = msgs[-n:]
+if not msgs:
+    print("no messages in the topic cache (server keeps ~12h)")
+else:
+    pri_names = {1: "min", 2: "low", 4: "high", 5: "urgent"}
+    table = []
+    for m in msgs:
+        t = datetime.datetime.fromtimestamp(m.get("time", 0)).strftime("%Y-%m-%d %H:%M:%S")
+        title = m.get("title") or ""
+        if not title:
+            body = m.get("message", "")
+            title = body[:57] + ("..." if len(body) > 57 else "")
+        pri = m.get("priority", 3)
+        pri_s = "" if pri == 3 else pri_names.get(pri, str(pri))
+        tags = ",".join(m.get("tags") or [])
+        table.append((t, title[:60], pri_s, tags))
+    headers = ("time", "title", "priority", "tags")
+    widths = [max(len(headers[i]), max((len(r[i]) for r in table), default=0)) for i in range(4)]
+    print("  ".join(h.ljust(widths[i]) for i, h in enumerate(headers)))
+    for r in table:
+        print("  ".join(r[i].ljust(widths[i]) for i in range(4)).rstrip())
+PY
+  fi
+
+  echo
+  account_json="$(curl -s "$NTFY_SERVER/v1/account" || true)"
+  ACCOUNT_JSON="$account_json" python3 - <<'PY'
+import json, os, datetime
+
+try:
+    a = json.loads(os.environ.get("ACCOUNT_JSON", ""))
+except ValueError:
+    a = {}
+stats = a.get("stats") or {}
+limits = a.get("limits") or {}
+used = stats.get("messages")
+limit = limits.get("messages")
+remaining = stats.get("messages_remaining")
+now = datetime.datetime.now(datetime.timezone.utc)
+reset = (now + datetime.timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+secs = int((reset - now).total_seconds())
+countdown = f"{secs // 3600}h {(secs % 3600) // 60}m"
+if used is None or limit is None:
+    print("quota: unavailable (could not read v1/account)")
+else:
+    print(f"quota: {used}/{limit} messages used today, {remaining} remaining (per-IP, resets in {countdown} at midnight UTC)")
+PY
+}
+
+cmd_notif_test_help() {
+  cat <<'EOF'
+Usage: oc-remote notif test
+
+Send a high-priority test push to your configured ntfy topic.
+Honors the mute file: prints a notice and sends nothing while muted.
+(`oc-remote notify-test` is an alias for this command.)
+EOF
+}
+
+cmd_notif_test() {
+  if [ "${1:-}" = "--help" ] || [ "${1:-}" = "-h" ]; then
+    cmd_notif_test_help
+    return
+  fi
+  if [ $# -gt 0 ]; then
+    cmd_notif_test_help >&2
+    exit 1
+  fi
+  local topic state until
+  state="$(mute_state)"
+  case "$state" in
+    muted)
+      echo "notifications are muted indefinitely — not sending (oc-remote notif on to unmute)"
+      return
+      ;;
+    muted-until\ *)
+      until="${state#muted-until }"
+      echo "notifications are muted until $(epoch_to_local "$until") — not sending (oc-remote notif on to unmute)"
+      return
+      ;;
+  esac
   topic="$(require_topic)"
   curl -sf \
     -H "Title: oc-remote notify-test" \
@@ -180,6 +536,25 @@ cmd_notify_test() {
     "$NTFY_SERVER/$topic" > /dev/null
   echo "sent to $NTFY_SERVER/$topic"
   echo "check your phone (ntfy app must be subscribed to this topic)"
+}
+
+cmd_notif() {
+  local sub="${1:-}"
+  [ $# -gt 0 ] && shift
+  case "$sub" in
+    off) cmd_notif_off "$@" ;;
+    on) cmd_notif_on "$@" ;;
+    status) cmd_notif_status "$@" ;;
+    history) cmd_notif_history "$@" ;;
+    test) cmd_notif_test "$@" ;;
+    ""|help|--help|-h) cmd_notif_help ;;
+    *)
+      echo "error: unknown notif subcommand: $sub" >&2
+      echo >&2
+      cmd_notif_help >&2
+      exit 1
+      ;;
+  esac
 }
 
 cmd_topic_help() {
@@ -228,7 +603,8 @@ command="${1:-help}"
 case "$command" in
   web) cmd_web "$@" ;;
   link) cmd_link "$@" ;;
-  notify-test) cmd_notify_test "$@" ;;
+  notif) cmd_notif "$@" ;;
+  notify-test) cmd_notif_test "$@" ;;  # back-compat alias for `notif test`
   topic) cmd_topic "$@" ;;
   help|--help|-h) usage ;;
   *)
