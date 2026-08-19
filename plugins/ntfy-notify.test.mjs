@@ -271,6 +271,93 @@ const uid = (prefix) => `${prefix}-u${++seq}`;
 }
 
 // =========================================================================
+// 5b. Subagent (child) sessions: idle + question suppressed, permission kept
+// =========================================================================
+{
+  reset();
+  const dir = makeRepo("git@github.com:leoncheng57/opencode-remote-control-and-notifications.git");
+  const hooks = await NtfyNotify({ directory: dir });
+
+  // Child session announced with parentID, exactly as the task tool creates it.
+  await hooks.event({
+    event: {
+      type: "session.created",
+      properties: {
+        info: { id: "ses-child-1", parentID: "ses-root-1", title: "Explore repo (@explore subagent)" },
+      },
+    },
+  });
+  await hooks.event({ event: { type: "session.idle", properties: { sessionID: "ses-child-1" } } });
+  check("child session idle does NOT notify", () => assert.equal(sent.length, 0));
+
+  await hooks.event({
+    event: { type: "session.status", properties: { sessionID: "ses-child-1", status: { type: "idle" } } },
+  });
+  check("child session.status idle does NOT notify", () => assert.equal(sent.length, 0));
+
+  await hooks["tool.execute.before"](
+    { tool: "question", sessionID: "ses-child-1", callID: "c-child" },
+    { args: { questions: [{ question: "Subagent asking?" }] } },
+  );
+  check("child session question does NOT notify", () => assert.equal(sent.length, 0));
+
+  // Permissions from a subagent still block on the user -> still notify.
+  await hooks.event({
+    event: {
+      type: "permission.asked",
+      properties: { id: uid("perm"), sessionID: "ses-child-1", permission: "bash", patterns: ["make"] },
+    },
+  });
+  check("child session permission STILL notifies", () => assert.equal(sent.length, 1));
+
+  // The sibling root session is unaffected.
+  reset();
+  await hooks.event({
+    event: { type: "session.updated", properties: { info: { id: "ses-root-1", title: "Parent work" } } },
+  });
+  await hooks.event({ event: { type: "session.idle", properties: { sessionID: "ses-root-1" } } });
+  check("root session idle still notifies", () => assert.equal(sent.length, 1));
+  check("root idle title untouched", () =>
+    assert.equal(title(), "[opencode...] Finished: Parent work"));
+}
+
+// =========================================================================
+// 5c. Unknown session: SDK fallback resolves parentage; no client fails open
+// =========================================================================
+{
+  // Fallback finds a parentID -> suppressed, and the result is cached.
+  reset();
+  const dir = makeRepo("git@github.com:leoncheng57/opencode-remote-control-and-notifications.git");
+  let lookups = 0;
+  const childClient = {
+    session: {
+      get: async ({ path: p }) => {
+        lookups++;
+        return { data: { id: p.id, parentID: "ses-root-x" } };
+      },
+    },
+  };
+  const hooks = await NtfyNotify({ directory: dir, client: childClient });
+  await hooks.event({ event: { type: "session.idle", properties: { sessionID: "ses-lazy-child" } } });
+  await hooks.event({ event: { type: "session.idle", properties: { sessionID: "ses-lazy-child" } } });
+  check("unseen child resolved via SDK is suppressed", () => assert.equal(sent.length, 0));
+  check("SDK parentage lookup is cached", () => assert.equal(lookups, 1));
+
+  // Fallback says no parent -> notifies like any root.
+  reset();
+  const rootClient = { session: { get: async ({ path: p }) => ({ data: { id: p.id } }) } };
+  const hooks2 = await NtfyNotify({ directory: dir, client: rootClient });
+  await hooks2.event({ event: { type: "session.idle", properties: { sessionID: uid("ses-lazy-root") } } });
+  check("unseen root resolved via SDK notifies", () => assert.equal(sent.length, 1));
+
+  // No client at all (or a broken one) fails open: notification still sends.
+  reset();
+  const hooks3 = await NtfyNotify({ directory: dir });
+  await hooks3.event({ event: { type: "session.idle", properties: { sessionID: uid("ses-noclient") } } });
+  check("unknown session without client fails open (notifies)", () => assert.equal(sent.length, 1));
+}
+
+// =========================================================================
 // 6. Title stays ASCII (ntfy headers are ISO-8859-1)
 // =========================================================================
 {

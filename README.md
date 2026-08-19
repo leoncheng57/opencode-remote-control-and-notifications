@@ -81,6 +81,11 @@ The plugin publishes to your private topic on three triggers:
 | Permission requested | high | 🔐 `Approval needed` — the command in a code block, then project |
 | Question asked | high | ❓ `Input needed` — question text with options as a bullet list, then project |
 
+Subagent (Task tool child) sessions never trigger idle or question
+notifications — they finish mid-turn while the parent is still working, so
+pinging for them is noise. Their permission requests still notify, because
+those block on the user just like a parent's.
+
 Bodies are sent as Markdown (rendered in the ntfy web app; shown as plain text
 on phones). Tapping a notification opens the exact session in the web UI via
 the ntfy `Click` action. `oc-remote web` saves its current tailnet URL to

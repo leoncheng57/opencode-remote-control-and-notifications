@@ -7,6 +7,13 @@
 //  - the agent requests a permission — includes what it wants to run
 //  - the agent asks a question (question tool) — includes the question text
 //
+// Subagent sessions (Task tool children, created with a parentID) are NOT the
+// user's turn boundary: their idle/question events fire mid-turn while the
+// parent is still working, which used to spam the feed with "Finished:
+// ... (@explore subagent)" pings. Idle and question notifications are therefore
+// suppressed for child sessions. Permission requests still notify regardless —
+// a subagent's approval prompt blocks on the user just like a parent's.
+//
 // Every title is prefixed with a truncated repo name ("[helix-hub-ai...]") so
 // the feed says at a glance which project a notification came from. The name is
 // derived from the git remote, not the directory, because worktree and scratch
@@ -58,7 +65,11 @@ const state = (globalThis[STATE_KEY] ||= {
   turnStart: new Map(), //      sessionID -> ts of last user message
   messageRoles: new Map(), //   messageID -> { sessionID, role }
   notifiedPermissions: new Set(), // permission IDs already notified
+  sessionParent: new Map(), //  sessionID -> parentID | null (null = known root)
 });
+// Older plugin instances in the same process may have created the state object
+// before this field existed; patch it in so all instances share one map.
+state.sessionParent ||= new Map();
 
 function prune(map) {
   while (map.size > MAX_TRACKED) map.delete(map.keys().next().value);
@@ -301,6 +312,13 @@ function trackEvent(event) {
       state.sessionTitle.set(info.id, info.title);
       prune(state.sessionTitle);
     }
+    // Remember parentage: subagent sessions carry parentID, roots do not.
+    // Storing null for roots marks them as "known root" so the send-time
+    // check can skip the SDK fallback lookup.
+    if (info.id) {
+      state.sessionParent.set(info.id, info.parentID || null);
+      prune(state.sessionParent);
+    }
     return;
   }
 
@@ -356,6 +374,30 @@ const NtfyNotify = async (ctx) => {
     return repoLabel ? `[${repoLabel}] ${title}` : title;
   }
 
+  // Subagent detection. Parentage usually comes from the session.created/
+  // updated events tracked above (subagents are created mid-turn, so a live
+  // plugin always sees them). The SDK lookup only covers sessions born before
+  // this process started. Unknown + no client resolves to "root": failing open
+  // risks one stray ping, failing closed risks silently losing every idle
+  // notification, and the latter defeats the plugin's purpose.
+  const client = ctx && ctx.client;
+  async function isChildSession(sessionId) {
+    if (!sessionId) return false;
+    if (state.sessionParent.has(sessionId)) {
+      return state.sessionParent.get(sessionId) != null;
+    }
+    try {
+      const res = await client.session.get({ path: { id: sessionId } });
+      const info = (res && res.data) || res || {};
+      const parent = info.parentID || null;
+      state.sessionParent.set(sessionId, parent);
+      prune(state.sessionParent);
+      return parent != null;
+    } catch (_) {
+      return false;
+    }
+  }
+
   function buildActions(sessionUrl, sessionLabel) {
     const actions = [];
     if (sessionUrl) actions.push({ label: sessionLabel, url: sessionUrl });
@@ -363,7 +405,8 @@ const NtfyNotify = async (ctx) => {
     return actions;
   }
 
-  function notifyIdle(sessionId) {
+  async function notifyIdle(sessionId) {
+    if (await isChildSession(sessionId)) return; // subagent turn, parent still busy
     const key = sessionId || "unknown";
     const now = Date.now();
     if (now - (state.lastIdleNotify.get(key) || 0) < IDLE_DEBOUNCE_MS) return;
@@ -460,11 +503,11 @@ const NtfyNotify = async (ctx) => {
       const props = event.properties || {};
       switch (event.type) {
         case "session.idle":
-          notifyIdle(props.sessionID || props.sessionId);
+          await notifyIdle(props.sessionID || props.sessionId);
           break;
         case "session.status":
           if (props.status && props.status.type === "idle") {
-            notifyIdle(props.sessionID || props.sessionId);
+            await notifyIdle(props.sessionID || props.sessionId);
           }
           break;
         // opencode >= 1.18 renamed this event; keep the old name for older builds.
@@ -478,6 +521,9 @@ const NtfyNotify = async (ctx) => {
     },
     "tool.execute.before": async (input, output) => {
       if (!input || input.tool !== "question") return;
+      // A subagent's question never reaches the user's prompt UI; pinging the
+      // phone for it would just be noise.
+      if (await isChildSession(input.sessionID)) return;
       const args = (output && output.args) || input.args;
       const link = sessionLink(input.sessionID);
       publish(topic, {
